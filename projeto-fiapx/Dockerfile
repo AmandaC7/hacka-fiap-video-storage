@@ -1,25 +1,16 @@
-# DOCKERFILE SIMPLES (sem boas práticas - propositalmente!)
-# Este é um exemplo de como NÃO fazer um Dockerfile
-
 FROM golang:1.21-alpine
 
-# Instalar ffmpeg
 RUN apk add --no-cache ffmpeg
 
-# Criar diretório de trabalho
 WORKDIR /app
 
-# Copiar arquivos
 COPY . .
 
-# Instalar dependências
-RUN go mod tidy
+RUN go mod download
+RUN CGO_ENABLED=0 go build -o video-processor main.go
 
-# Criar diretórios necessários
 RUN mkdir -p uploads outputs temp
 
-# Expor porta
 EXPOSE 8080
 
-# Executar aplicação
-CMD ["go", "run", "main.go"] 
+CMD ["./video-processor"]

@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 type VideoRequest struct {
@@ -25,10 +27,37 @@ type ProcessingResult struct {
 	ZipPath    string   `json:"zip_path,omitempty"`
 	FrameCount int      `json:"frame_count,omitempty"`
 	Images     []string `json:"images,omitempty"`
+	JobID      string   `json:"job_id,omitempty"`
+	Status     string   `json:"status,omitempty"`
+}
+
+type VideoJob struct {
+	JobID     string `json:"job_id"`
+	VideoPath string `json:"video_path"`
+}
+
+type BatchUploadResult struct {
+	Success bool               `json:"success"`
+	Message string             `json:"message"`
+	Jobs    []ProcessingResult `json:"jobs"`
+}
+
+type JobStatus struct {
+	JobID      string `json:"job_id"`
+	Status     string `json:"status"`
+	Message    string `json:"message"`
+	ZipPath    string `json:"zip_path,omitempty"`
+	FrameCount int    `json:"frame_count,omitempty"`
+	UpdatedAt  string `json:"updated_at"`
 }
 
 func main() {
 	createDirs()
+
+	if os.Getenv("APP_MODE") == "worker" {
+		runWorker()
+		return
+	}
 
 	r := gin.Default()
 
@@ -53,11 +82,20 @@ func main() {
 		c.String(200, getHTMLForm())
 	})
 
-	r.POST("/upload", handleVideoUpload)
-
 	r.GET("/download/:filename", handleDownload)
 
 	r.GET("/api/status", handleStatus)
+
+	r.GET("/api/jobs/:job_id", handleJobStatus)
+
+	publisher, err := newRabbitPublisher()
+	if err != nil {
+		log.Printf("Aviso: RabbitMQ indisponivel: %v", err)
+		publisher = nil
+	}
+	r.POST("/upload", func(c *gin.Context) {
+		handleVideoUpload(c, publisher)
+	})
 
 	fmt.Println("🎬 Servidor iniciado na porta 8080")
 	fmt.Println("📂 Acesse: http://localhost:8080")
@@ -66,61 +104,290 @@ func main() {
 }
 
 func createDirs() {
-	dirs := []string{"uploads", "outputs", "temp"}
+	dirs := []string{"uploads", "outputs", "temp", "outputs/status"}
 	for _, dir := range dirs {
 		os.MkdirAll(dir, 0755)
 	}
 }
 
-func handleVideoUpload(c *gin.Context) {
-	file, header, err := c.Request.FormFile("video")
+type RabbitPublisher struct {
+	connection *amqp.Connection
+	channel    *amqp.Channel
+}
+
+const videoQueueName = "video.processing"
+
+func rabbitURL() string {
+	if url := os.Getenv("RABBITMQ_URL"); url != "" {
+		return url
+	}
+	return "amqp://guest:guest@localhost:5672/"
+}
+
+func newRabbitPublisher() (*RabbitPublisher, error) {
+	var lastErr error
+	for attempt := 1; attempt <= 30; attempt++ {
+		connection, err := amqp.Dial(rabbitURL())
+		if err == nil {
+			channel, err := connection.Channel()
+			if err == nil {
+				_, err = channel.QueueDeclare(videoQueueName, true, false, false, false, nil)
+				if err == nil {
+					return &RabbitPublisher{connection: connection, channel: channel}, nil
+				}
+				channel.Close()
+			}
+			connection.Close()
+			lastErr = err
+		} else {
+			lastErr = err
+		}
+		log.Printf("RabbitMQ ainda indisponível (tentativa %d/30): %v", attempt, lastErr)
+		time.Sleep(time.Second)
+	}
+	return nil, lastErr
+}
+
+func (publisher *RabbitPublisher) Publish(job VideoJob) error {
+	body, err := json.Marshal(job)
 	if err != nil {
-		c.JSON(400, ProcessingResult{
-			Success: false,
-			Message: "Erro ao receber arquivo: " + err.Error(),
-		})
-		return
-	}
-	defer file.Close()
-
-	if !isValidVideoFile(header.Filename) {
-		c.JSON(400, ProcessingResult{
-			Success: false,
-			Message: "Formato de arquivo não suportado. Use: mp4, avi, mov, mkv",
-		})
-		return
+		return err
 	}
 
-	timestamp := time.Now().Format("20060102_150405")
-	filename := fmt.Sprintf("%s_%s", timestamp, header.Filename)
-	videoPath := filepath.Join("uploads", filename)
+	return publisher.channel.Publish(
+		"",
+		videoQueueName,
+		false,
+		false,
+		amqp.Publishing{
+			ContentType:  "application/json",
+			DeliveryMode: amqp.Persistent,
+			Body:         body,
+		},
+	)
+}
 
-	out, err := os.Create(videoPath)
+func runWorker() {
+	var connection *amqp.Connection
+	var err error
+	for attempt := 1; attempt <= 30; attempt++ {
+		connection, err = amqp.Dial(rabbitURL())
+		if err == nil {
+			break
+		}
+		log.Printf("RabbitMQ ainda indisponível (tentativa %d/30): %v", attempt, err)
+		time.Sleep(time.Second)
+	}
 	if err != nil {
-		c.JSON(500, ProcessingResult{
-			Success: false,
-			Message: "Erro ao salvar arquivo: " + err.Error(),
-		})
-		return
+		log.Fatalf("Erro ao conectar ao RabbitMQ após 30 tentativas: %v", err)
 	}
-	defer out.Close()
+	defer connection.Close()
 
-	_, err = io.Copy(out, file)
+	channel, err := connection.Channel()
 	if err != nil {
-		c.JSON(500, ProcessingResult{
+		log.Fatalf("Erro ao abrir canal RabbitMQ: %v", err)
+	}
+	defer channel.Close()
+
+	_, err = channel.QueueDeclare(videoQueueName, true, false, false, false, nil)
+	if err != nil {
+		log.Fatalf("Erro ao declarar fila: %v", err)
+	}
+	if err := channel.Qos(1, 0, false); err != nil {
+		log.Fatalf("Erro ao configurar QoS: %v", err)
+	}
+
+	deliveries, err := channel.Consume(videoQueueName, "", false, false, false, false, nil)
+	if err != nil {
+		log.Fatalf("Erro ao iniciar consumidor: %v", err)
+	}
+
+	log.Println("Video Worker iniciado; aguardando jobs...")
+	for delivery := range deliveries {
+		var job VideoJob
+		if err := json.Unmarshal(delivery.Body, &job); err != nil {
+			log.Printf("Job invalido: %v", err)
+			delivery.Nack(false, false)
+			continue
+		}
+
+		log.Printf("Processando job %s: %s", job.JobID, job.VideoPath)
+		writeJobStatus(JobStatus{
+			JobID: job.JobID, Status: "processing",
+			Message: "Processando vídeo...", UpdatedAt: time.Now().Format(time.RFC3339),
+		})
+
+		result := processVideo(job.VideoPath, job.JobID)
+		os.Remove(job.VideoPath)
+
+		status := JobStatus{
+			JobID: job.JobID, Status: "completed",
+			Message: result.Message, ZipPath: result.ZipPath,
+			FrameCount: result.FrameCount, UpdatedAt: time.Now().Format(time.RFC3339),
+		}
+		if !result.Success {
+			status.Status = "failed"
+		}
+		writeJobStatus(status)
+
+		delivery.Ack(false)
+	}
+}
+
+func writeJobStatus(status JobStatus) {
+	statusPath := filepath.Join("outputs", "status", status.JobID+".json")
+	body, err := json.Marshal(status)
+	if err != nil {
+		log.Printf("Erro ao serializar status do job %s: %v", status.JobID, err)
+		return
+	}
+	if err := os.WriteFile(statusPath, body, 0644); err != nil {
+		log.Printf("Erro ao salvar status do job %s: %v", status.JobID, err)
+	}
+}
+
+func handleJobStatus(c *gin.Context) {
+	jobID := c.Param("job_id")
+	statusPath := filepath.Join("outputs", "status", jobID+".json")
+	body, err := os.ReadFile(statusPath)
+	if os.IsNotExist(err) {
+		c.JSON(404, gin.H{"error": "Job não encontrado"})
+		return
+	}
+	if err != nil {
+		c.JSON(500, gin.H{"error": "Erro ao consultar status do job"})
+		return
+	}
+
+	var status JobStatus
+	if err := json.Unmarshal(body, &status); err != nil {
+		c.JSON(500, gin.H{"error": "Erro ao ler status do job"})
+		return
+	}
+	c.JSON(200, status)
+}
+
+func handleVideoUpload(c *gin.Context, publisher *RabbitPublisher) {
+	if err := c.Request.ParseMultipartForm(1024 << 20); err != nil {
+		c.JSON(400, BatchUploadResult{
 			Success: false,
-			Message: "Erro ao salvar arquivo: " + err.Error(),
+			Message: "Erro ao receber arquivos: " + err.Error(),
 		})
 		return
 	}
 
-	result := processVideo(videoPath, timestamp)
-
-	if result.Success {
-		os.Remove(videoPath)
+	headers := c.Request.MultipartForm.File["video"]
+	if len(headers) == 0 {
+		c.JSON(400, BatchUploadResult{
+			Success: false,
+			Message: "Nenhum vídeo foi enviado",
+		})
+		return
 	}
 
-	c.JSON(200, result)
+	results := make([]ProcessingResult, 0, len(headers))
+	for _, header := range headers {
+		if !isValidVideoFile(header.Filename) {
+			results = append(results, ProcessingResult{
+				Success: false,
+				Status:  "failed",
+				Message: header.Filename + ": formato não suportado",
+			})
+			continue
+		}
+
+		file, err := header.Open()
+		if err != nil {
+			results = append(results, ProcessingResult{
+				Success: false,
+				Status:  "failed",
+				Message: header.Filename + ": erro ao abrir arquivo: " + err.Error(),
+			})
+			continue
+		}
+
+		timestamp := time.Now().Format("20060102_150405")
+		jobID := fmt.Sprintf("job_%d", time.Now().UnixNano())
+		videoPath := filepath.Join("uploads", fmt.Sprintf("%s_%s", timestamp, header.Filename))
+
+		out, err := os.Create(videoPath)
+		if err != nil {
+			file.Close()
+			results = append(results, ProcessingResult{
+				Success: false,
+				Status:  "failed",
+				JobID:   jobID,
+				Message: header.Filename + ": erro ao salvar arquivo: " + err.Error(),
+			})
+			continue
+		}
+
+		_, copyErr := io.Copy(out, file)
+		file.Close()
+		closeErr := out.Close()
+		if copyErr != nil || closeErr != nil {
+			os.Remove(videoPath)
+			message := copyErr
+			if message == nil {
+				message = closeErr
+			}
+			results = append(results, ProcessingResult{
+				Success: false,
+				Status:  "failed",
+				JobID:   jobID,
+				Message: header.Filename + ": erro ao salvar arquivo: " + message.Error(),
+			})
+			continue
+		}
+
+		if publisher == nil {
+			os.Remove(videoPath)
+			results = append(results, ProcessingResult{
+				Success: false,
+				Status:  "failed",
+				JobID:   jobID,
+				Message: header.Filename + ": RabbitMQ indisponível",
+			})
+			continue
+		}
+
+		job := VideoJob{JobID: jobID, VideoPath: videoPath}
+		if err := publisher.Publish(job); err != nil {
+			os.Remove(videoPath)
+			results = append(results, ProcessingResult{
+				Success: false,
+				Status:  "failed",
+				JobID:   jobID,
+				Message: header.Filename + ": erro ao enviar para RabbitMQ: " + err.Error(),
+			})
+			continue
+		}
+
+		writeJobStatus(JobStatus{
+			JobID: jobID, Status: "queued",
+			Message:   header.Filename + ": aguardando processamento",
+			UpdatedAt: time.Now().Format(time.RFC3339),
+		})
+		results = append(results, ProcessingResult{
+			Success: true,
+			Status:  "queued",
+			JobID:   jobID,
+			Message: header.Filename + ": recebido e enviado para processamento",
+		})
+	}
+
+	queuedCount := 0
+	for _, result := range results {
+		if result.Success {
+			queuedCount++
+		}
+	}
+
+	c.JSON(202, BatchUploadResult{
+		Success: queuedCount > 0,
+		Message: fmt.Sprintf("%d de %d vídeos enviados para processamento", queuedCount, len(headers)),
+		Jobs:    results,
+	})
 }
 
 func processVideo(videoPath, timestamp string) ProcessingResult {
@@ -378,14 +645,14 @@ func getHTMLForm() string {
     <div class="container">
         <h1>🎬 FIAP X - Processador de Vídeos</h1>
         <p style="text-align: center; color: #666;">
-            Faça upload de um vídeo e receba um ZIP com todos os frames extraídos!
+            Faça upload de vários vídeos e receba um ZIP com os frames de cada vídeo!
         </p>
         
         <form id="uploadForm" class="upload-form">
-            <p><strong>Selecione um arquivo de vídeo:</strong></p>
-            <input type="file" id="videoFile" accept="video/*" required>
+            <p><strong>Selecione um ou mais vídeos:</strong></p>
+            <input type="file" id="videoFile" accept="video/*" multiple required>
             <br>
-            <button type="submit">🚀 Processar Vídeo</button>
+            <button type="submit">🚀 Processar Vídeos</button>
         </form>
         
         <div class="loading" id="loading">
@@ -405,15 +672,15 @@ func getHTMLForm() string {
             e.preventDefault();
             
             const fileInput = document.getElementById('videoFile');
-            const file = fileInput.files[0];
+            const files = Array.from(fileInput.files);
             
-            if (!file) {
-                showResult('Selecione um arquivo de vídeo!', 'error');
+            if (files.length === 0) {
+                showResult('Selecione pelo menos um arquivo de vídeo!', 'error');
                 return;
             }
             
             const formData = new FormData();
-            formData.append('video', file);
+            files.forEach(file => formData.append('video', file));
             
             showLoading(true);
             hideResult();
@@ -426,13 +693,9 @@ func getHTMLForm() string {
                 
                 const result = await response.json();
                 
-                if (result.success) {
-                    showResult(
-                        result.message + 
-                        '<br><br><a href="/download/' + result.zip_path + '" class="download-btn">⬇️ Download ZIP</a>',
-                        'success'
-                    );
-                    loadFilesList();
+                if (result.jobs && result.jobs.length > 0) {
+                    showResult(result.message, 'loading');
+                    pollJobs(result.jobs);
                 } else {
                     showResult('Erro: ' + result.message, 'error');
                 }
@@ -456,6 +719,95 @@ func getHTMLForm() string {
         
         function showLoading(show) {
             document.getElementById('loading').style.display = show ? 'block' : 'none';
+        }
+
+        async function pollJobs(jobs) {
+            const state = jobs.map(job => ({
+                jobId: job.job_id,
+                success: job.success,
+                message: job.message
+            }));
+            const active = state.filter(job => job.jobId);
+
+            if (active.length === 0) {
+                showResult(
+                    state.map(job => 'Erro: ' + job.message).join('<br>'),
+                    'error'
+                );
+                return;
+            }
+
+            for (let attempt = 0; attempt < 600; attempt++) {
+                let pending = 0;
+                const lines = [];
+
+                for (const job of active) {
+                    try {
+                        const response = await fetch('/api/jobs/' + encodeURIComponent(job.jobId));
+                        if (response.ok) {
+                            const status = await response.json();
+                            if (status.status === 'completed') {
+                                lines.push(
+                                    status.message +
+                                    ' <a href="/download/' + status.zip_path + '" class="download-btn">⬇️ ZIP</a>'
+                                );
+                            } else if (status.status === 'failed') {
+                                lines.push('Erro: ' + status.message);
+                            } else {
+                                pending++;
+                                lines.push('⏳ ' + status.message);
+                            }
+                        } else {
+                            pending++;
+                            lines.push('⏳ Aguardando status do processamento');
+                        }
+                    } catch (error) {
+                        pending++;
+                        lines.push('Erro ao consultar status: ' + error.message);
+                    }
+                }
+
+                const failedJobs = state.filter(job => !job.jobId);
+                failedJobs.forEach(job => lines.push('Erro: ' + job.message));
+                showResult(lines.join('<br><br>'), pending > 0 ? 'loading' : 'success');
+
+                if (pending === 0) {
+                    loadFilesList();
+                    return;
+                }
+                await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+            showResult('O processamento está demorando mais que o esperado.', 'error');
+        }
+
+        async function pollJob(jobId) {
+            for (let attempt = 0; attempt < 600; attempt++) {
+                try {
+                    const response = await fetch('/api/jobs/' + encodeURIComponent(jobId));
+                    if (response.ok) {
+                        const status = await response.json();
+                        if (status.status === 'completed') {
+                            showResult(
+                                status.message +
+                                '<br><br><a href="/download/' + status.zip_path + '" class="download-btn">⬇️ Download ZIP</a>',
+                                'success'
+                            );
+                            loadFilesList();
+                            return;
+                        }
+                        if (status.status === 'failed') {
+                            showResult('Erro: ' + status.message, 'error');
+                            return;
+                        }
+                        showResult('⏳ Status: ' + status.status + ' — ' + status.message, 'loading');
+                    }
+                } catch (error) {
+                    showResult('Erro ao consultar processamento: ' + error.message, 'error');
+                    return;
+                }
+                await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+            showResult('O processamento está demorando mais que o esperado.', 'error');
         }
         
         async function loadFilesList() {
